@@ -1,4 +1,4 @@
-import { config } from './config/env';
+import { config, validateProductionConfig } from './config/env';
 import { initDb, closeDb } from './db/db';
 import { initRedis } from './redis/client';
 import { QueueManager } from './queues/queue-manager';
@@ -12,7 +12,22 @@ import { createServer } from './api/server';
 async function bootstrap() {
   console.log('====================================================');
   console.log('⚡ LeetRoot: Real-World DSA Pattern Finder Engine');
+  console.log(`🚀 Mode: ${config.processMode.toUpperCase()} | Env: ${config.nodeEnv.toUpperCase()}`);
   console.log('====================================================');
+
+  // 0. Production Configuration Validation (fail fast)
+  if (config.nodeEnv === 'production') {
+    const valResult = validateProductionConfig();
+    for (const w of valResult.warnings) {
+      console.warn(`[Config Warning] ${w}`);
+    }
+    if (!valResult.valid) {
+      for (const e of valResult.errors) {
+        console.error(`[Config Error] ${e}`);
+      }
+      throw new Error(`[Bootstrap Error] Invalid production configuration: ${valResult.errors.join('; ')}`);
+    }
+  }
 
   // 1. Initialize Postgres Database
   const dbOk = await initDb();
@@ -23,34 +38,48 @@ async function bootstrap() {
   // 3. Initialize BullMQ Queues
   const queueManager = QueueManager.getInstance();
 
-  // 4. Start BullMQ Workers
-  if (redisOk) {
-    startScanWorker();
-    startVerifyWorker();
-    startSyncWorker();
-  }
-
-  // 5. Seed initial verified dataset if DB is empty
-  try {
-    const stats = await getStats();
-    if (stats.totalExamples === 0) {
-      console.log('[Bootstrap] No examples found in database. Seeding production examples...');
-      await runSeeds();
+  // 4. Start BullMQ Workers (in worker or all mode)
+  if (config.processMode === 'worker' || config.processMode === 'all') {
+    if (redisOk) {
+      startScanWorker();
+      startVerifyWorker();
+      startSyncWorker();
+      console.log('[Bootstrap] Started all 3 BullMQ background workers (scan, verify, sync)');
     } else {
-      console.log(`[Bootstrap] Database currently contains ${stats.totalExamples} verified production examples.`);
+      console.warn('[Bootstrap Warning] Redis unavailable; background workers not started.');
     }
-  } catch (err: any) {
-    console.warn('[Bootstrap] Auto-seed check failed, running default seed:', err.message);
-    await runSeeds();
   }
 
-  // 6. Start HTTP Server for Browser Extension
-  const app = createServer();
-  const server = app.listen(config.port, () => {
-    console.log(`\n🚀 LeetRoot API Server running on http://localhost:${config.port}`);
-    console.log(`📡 Ready to serve LeetCode Browser Extension (Phase 3)`);
-    console.log(`🔍 Try: http://localhost:${config.port}/api/examples/by-tag?tags=heap-priority-queue\n`);
-  });
+  // 5. Seed initial verified dataset if DB is empty (only in non-production or explicit AUTO_SEED)
+  if (config.nodeEnv !== 'production' || process.env.AUTO_SEED === 'true') {
+    try {
+      const stats = await getStats();
+      if (stats.totalExamples === 0) {
+        console.log('[Bootstrap] No examples found in database. Seeding production examples...');
+        await runSeeds();
+      } else {
+        console.log(`[Bootstrap] Database currently contains ${stats.totalExamples} verified production examples.`);
+      }
+    } catch (err: any) {
+      console.warn('[Bootstrap] Auto-seed check failed, running default seed:', err.message);
+      await runSeeds();
+    }
+  } else {
+    console.log('[Bootstrap] Production mode: auto-seeding skipped. Use "npm run seed" or migration scripts for data initialization.');
+  }
+
+  // 6. Start HTTP Server (in api or all mode)
+  let server: any = null;
+  if (config.processMode === 'api' || config.processMode === 'all') {
+    const app = createServer();
+    server = app.listen(config.port, () => {
+      console.log(`\n🚀 LeetRoot API Server running on http://localhost:${config.port}`);
+      console.log(`📡 Ready to serve LeetCode Browser Extension (Phase 3)`);
+      console.log(`🔍 Try: http://localhost:${config.port}/api/examples/by-tag?tags=heap-priority-queue\n`);
+    });
+  } else {
+    console.log('\n⚙️ LeetRoot Worker Engine running. HTTP Server disabled in worker mode.\n');
+  }
 
   // Graceful shutdown
   let isShuttingDown = false;
@@ -79,11 +108,14 @@ async function bootstrap() {
         `in worker(s): ${stopResult.timedOutWorkers.join(', ')}. ` +
         `Preserving database and Redis connection pools to prevent abrupt termination of in-flight operations.`
       );
-      // Close HTTP server to stop accepting new requests, then exit non-zero
-      server.close(() => {
-        console.error('[Shutdown Error] Process terminating with non-zero exit code due to worker drain timeout.');
+      if (server) {
+        server.close(() => {
+          console.error('[Shutdown Error] Process terminating with non-zero exit code due to worker drain timeout.');
+          process.exit(1);
+        });
+      } else {
         process.exit(1);
-      });
+      }
       setTimeout(() => process.exit(1), 2000).unref();
       return;
     }
@@ -95,7 +127,7 @@ async function bootstrap() {
       console.warn('[Shutdown] Note while closing BullMQ queues:', err.message);
     }
 
-    server.close(async () => {
+    const finalizeCleanup = async () => {
       try {
         const { closeRedis } = await import('./redis/client');
         await closeRedis();
@@ -105,7 +137,13 @@ async function bootstrap() {
         console.warn('[Shutdown] Error during connection cleanup:', err.message);
       }
       process.exit(0);
-    });
+    };
+
+    if (server) {
+      server.close(finalizeCleanup);
+    } else {
+      await finalizeCleanup();
+    }
   };
 
   process.on('SIGINT', () => shutdown('SIGINT'));

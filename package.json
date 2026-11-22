@@ -12,7 +12,9 @@
     "test:integrity": "tsx test/stage5-upstream-integrity.test.ts && tsx test/stage5-idempotent-seeds.test.ts",
     "test:stage6": "tsx test/stage6-scan-to-extension.test.ts",
     "test:stage7": "tsx test/stage7-catalog-expansion.test.ts",
-    "test:stage8": "tsx test/stage8-operational-reliability.test.ts"
+    "test:stage8": "tsx test/stage8-operational-reliability.test.ts",
+    "test:stage9": "tsx test/stage9-production-readiness.test.ts",
+    "db:migrate": "tsx src/db/migrator.ts"
   },
   "keywords": [],
   "author": "",

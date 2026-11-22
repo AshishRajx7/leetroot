@@ -1,31 +1,124 @@
 import express, { Express, Request, Response, NextFunction } from 'express';
 import cors from 'cors';
 import { apiRouter, apiV1Router } from './routes';
+import { createRateLimiter } from './middleware/rate-limiter';
+import { config } from '../config/env';
 
 export function createServer(): Express {
   const app = express();
 
-  // Permissive CORS to allow extension content scripts on leetcode.com to call local API
+  // 1. HTTP Security Headers
+  app.use((req: Request, res: Response, next: NextFunction) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('X-XSS-Protection', '1; mode=block');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    if (process.env.NODE_ENV === 'production') {
+      res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+    }
+    next();
+  });
+
+  // 2. CORS: allow extension content scripts and configurable origins
+  const corsOrigin = config.corsOrigin || '*';
   app.use(
     cors({
-      origin: '*',
+      origin: corsOrigin === '*' ? '*' : corsOrigin.split(',').map((s) => s.trim()),
       methods: ['GET', 'POST', 'OPTIONS'],
-      allowedHeaders: ['Content-Type', 'Authorization'],
+      allowedHeaders: ['Content-Type', 'Authorization', 'x-admin-token'],
     })
   );
 
-  app.use(express.json());
+  // 3. Request body parsing with strict size bounds (1 MB limit)
+  app.use(express.json({ limit: '1mb' }));
 
-  // Request logger
+  // 4. Lightweight sliding-window rate limiter
+  app.use(createRateLimiter({ windowMs: 60000, maxRequests: 120 }));
+
+  // 5. Request logger (structured JSON in production, human-readable in development)
   app.use((req: Request, res: Response, next: NextFunction) => {
     const start = Date.now();
     res.on('finish', () => {
       const duration = Date.now() - start;
-      if (req.path !== '/api/health') {
+      if (req.path === '/health/live' || req.path === '/api/health') return;
+
+      if (process.env.NODE_ENV === 'production') {
+        const logEntry = {
+          timestamp: new Date().toISOString(),
+          level: res.statusCode >= 500 ? 'error' : res.statusCode >= 400 ? 'warn' : 'info',
+          service: 'api',
+          method: req.method,
+          path: req.originalUrl.split('?')[0],
+          statusCode: res.statusCode,
+          durationMs: duration,
+        };
+        console.log(JSON.stringify(logEntry));
+      } else {
         console.log(`[HTTP] ${req.method} ${req.originalUrl} ${res.statusCode} (${duration}ms)`);
       }
     });
     next();
+  });
+
+  // =============================================================
+  // PRODUCTION HEALTH & READINESS PROBES
+  // =============================================================
+
+  /**
+   * GET /health/live (Liveness probe)
+   * Lightweight process availability probe. Does not query external dependencies.
+   */
+  app.get('/health/live', (_req: Request, res: Response) => {
+    res.status(200).json({
+      status: 'ok',
+      uptimeSeconds: Math.floor(process.uptime()),
+      timestamp: new Date().toISOString(),
+    });
+  });
+
+  /**
+   * GET /health/ready (Readiness probe)
+   * Verifies critical dependencies (PostgreSQL & Redis) before accepting traffic.
+   */
+  app.get('/health/ready', async (_req: Request, res: Response) => {
+    let pgOk = false;
+    let redisOk = false;
+
+    try {
+      const { query, getIsPostgresConnected } = await import('../db/db');
+      if (getIsPostgresConnected()) {
+        const timeoutPromise = new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 2000));
+        await Promise.race([query('SELECT 1;'), timeoutPromise]);
+        pgOk = true;
+      }
+    } catch {
+      pgOk = false;
+    }
+
+    try {
+      const { getRedisClient, getIsRedisConnected } = await import('../redis/client');
+      if (getIsRedisConnected()) {
+        const redis = getRedisClient();
+        if (redis) {
+          const timeoutPromise = new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 2000));
+          const pong = await Promise.race([redis.ping(), timeoutPromise]);
+          redisOk = pong === 'PONG';
+        }
+      }
+    } catch {
+      redisOk = false;
+    }
+
+    const isReady = pgOk && redisOk;
+    const statusCode = isReady ? 200 : 503;
+    res.status(statusCode).json({
+      status: isReady ? 'ready' : 'unhealthy',
+      dependencies: {
+        postgres: pgOk ? 'connected' : 'disconnected',
+        redis: redisOk ? 'connected' : 'disconnected',
+      },
+      timestamp: new Date().toISOString(),
+    });
   });
 
   // API routers: canonical v1 router and general router

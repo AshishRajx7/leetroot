@@ -1,0 +1,28 @@
+# Dependency & Compilation Caches
+node_modules
+dist
+npm-debug.log*
+
+# Git & Repository Metadata
+.git
+.github
+.gitignore
+
+# Environment Configurations & Secret Files
+.env
+.env.*
+!.env.production.example
+
+# Test Suites & Artifacts
+test
+coverage
+*.test.ts
+*.spec.ts
+
+# Documentation & Tooling
+docs
+.gemini
+docker
+
+# Local Logs
+*.log

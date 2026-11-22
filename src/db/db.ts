@@ -69,9 +69,10 @@ export async function initDb(): Promise<boolean> {
   try {
     pool = new Pool({
       connectionString: config.database.url,
-      connectionTimeoutMillis: 3000,
+      connectionTimeoutMillis: 5000,
       idleTimeoutMillis: 30000,
-      max: 20,
+      max: isTest ? 20 : (config.database.maxPool || 10),
+      ssl: config.database.ssl ? { rejectUnauthorized: false } : undefined,
     });
 
     pool.on('error', (err) => {
@@ -83,24 +84,9 @@ export async function initDb(): Promise<boolean> {
     console.log('[DB] Successfully connected to PostgreSQL at', maskConnectionUrl(config.database.url));
     
     try {
-      // Execute schema migrations
-      const schemaPath = path.join(__dirname, 'schema.sql');
-      if (fs.existsSync(schemaPath)) {
-        const sql = fs.readFileSync(schemaPath, 'utf8');
-        try {
-          await client.query(sql);
-          console.log('[DB] Applied schema.sql successfully');
-        } catch (schemaErr: any) {
-          if (schemaErr.message.includes('uq_code_examples_location') && !isTest) {
-            console.warn(
-              '[DB Warning] Unique index uq_code_examples_location could not be created on existing development database due to legacy duplicate rows:',
-              schemaErr.message
-            );
-          } else {
-            throw schemaErr;
-          }
-        }
-      }
+      // Execute schema migrations under distributed PostgreSQL advisory lock
+      const { runMigrations } = await import('./migrator');
+      await runMigrations(client);
     } finally {
       client.release();
     }

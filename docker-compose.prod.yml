@@ -1,0 +1,133 @@
+# ==============================================================================
+# LeetRoot Production Docker Compose
+# Architecture: Separate API & Worker containers, persistent PostgreSQL & Redis
+# ==============================================================================
+
+services:
+  # ----------------------------------------------------------------------------
+  # 1. PostgreSQL 16 Primary Database
+  # ----------------------------------------------------------------------------
+  postgres:
+    image: postgres:16-alpine
+    container_name: leetroot-postgres-prod
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-leetroot}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be provided in production}
+      POSTGRES_DB: ${POSTGRES_DB:-leetroot}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres_prod_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-leetroot} -d ${POSTGRES_DB:-leetroot}"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    deploy:
+      resources:
+        limits:
+          memory: 1G
+
+  # ----------------------------------------------------------------------------
+  # 2. Redis 7 Cache & BullMQ Queue Store
+  # Crucial: Configured with noeviction and appendonly to prevent job loss
+  # ----------------------------------------------------------------------------
+  redis:
+    image: redis:7-alpine
+    container_name: leetroot-redis-prod
+    restart: unless-stopped
+    command: >
+      redis-server
+      --appendonly yes
+      --appendfsync everysec
+      --maxmemory 512mb
+      --maxmemory-policy noeviction
+    ports:
+      - "${REDIS_PORT:-6379}:6379"
+    volumes:
+      - redis_prod_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+    deploy:
+      resources:
+        limits:
+          memory: 768M
+
+  # ----------------------------------------------------------------------------
+  # 3. LeetRoot API Server Process (MODE=api)
+  # Serves high-performance read-only endpoints for the Chrome extension
+  # ----------------------------------------------------------------------------
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: leetroot-api-prod
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      MODE: api
+      PORT: 4000
+      DATABASE_URL: postgresql://${POSTGRES_USER:-leetroot}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-leetroot}
+      REDIS_URL: redis://redis:6379
+      ADMIN_API_KEY: ${ADMIN_API_KEY:?ADMIN_API_KEY must be configured in production}
+      GITHUB_TOKEN: ${GITHUB_TOKEN:-}
+      CORS_ORIGIN: ${CORS_ORIGIN:-*}
+      POSTGRES_POOL_MAX: ${POSTGRES_POOL_MAX:-10}
+    ports:
+      - "4000:4000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "node -e \"fetch('http://localhost:4000/health/ready').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))\""]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    stop_grace_period: 15s
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+
+  # ----------------------------------------------------------------------------
+  # 4. LeetRoot Background Worker Process (MODE=worker)
+  # Executes AST pattern scanning, NIM LLM verification, and catalog sync
+  # ----------------------------------------------------------------------------
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: leetroot-worker-prod
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      MODE: worker
+      DATABASE_URL: postgresql://${POSTGRES_USER:-leetroot}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-leetroot}
+      REDIS_URL: redis://redis:6379
+      NVIDIA_NIM_API_KEY: ${NVIDIA_NIM_API_KEY:-}
+      GITHUB_TOKEN: ${GITHUB_TOKEN:-}
+      ADMIN_API_KEY: ${ADMIN_API_KEY:-}
+      POSTGRES_POOL_MAX: ${POSTGRES_POOL_MAX:-10}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    stop_grace_period: 15s
+    deploy:
+      resources:
+        limits:
+          memory: 1G
+
+volumes:
+  postgres_prod_data:
+  redis_prod_data:

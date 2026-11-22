@@ -162,12 +162,17 @@ export const config = {
   port: parseInt(process.env.PORT || (isTest ? '4001' : '4000'), 10),
   nodeEnv,
   isTest,
+  processMode: ((process.env.PROCESS_MODE || process.env.MODE || 'all').toLowerCase() as 'all' | 'api' | 'worker'),
+  corsOrigin: process.env.CORS_ORIGIN || '*',
+  logLevel: process.env.LOG_LEVEL || 'info',
   database: {
     url: resolvedDatabaseUrl,
     user: process.env.POSTGRES_USER || 'leetroot',
     password: process.env.POSTGRES_PASSWORD || 'leetroot_secret',
     db: resolvedDbName,
     port: parseInt(process.env.POSTGRES_PORT || '5432', 10),
+    ssl: process.env.POSTGRES_SSL === 'true',
+    maxPool: parseInt(process.env.POSTGRES_POOL_MAX || (isTest ? '20' : '10'), 10),
   },
   testDatabase: {
     url: process.env.TEST_DATABASE_URL !== undefined ? process.env.TEST_DATABASE_URL : defaultTestDbUrl,
@@ -191,6 +196,67 @@ export const config = {
   },
   adminApiKey: process.env.ADMIN_API_KEY || process.env.METRICS_TOKEN || '',
 };
+
+export interface ProductionValidationResult {
+  valid: boolean;
+  errors: string[];
+  warnings: string[];
+}
+
+/**
+ * Validates production environment configuration.
+ * Fails fast on missing secrets, default passwords, or insecure parameters.
+ * Never prints raw credential values in log/error output.
+ */
+export function validateProductionConfig(
+  targetConfig: typeof config = config,
+  overrideEnv: string = targetConfig.nodeEnv
+): ProductionValidationResult {
+  const errors: string[] = [];
+  const warnings: string[] = [];
+
+  if (overrideEnv === 'production') {
+    // 1. Database validation
+    if (!targetConfig.database.url || targetConfig.database.url.trim() === '') {
+      errors.push('DATABASE_URL is required in production.');
+    } else {
+      if (targetConfig.database.url.includes('leetroot_secret')) {
+        errors.push('DATABASE_URL must not use the default development password (leetroot_secret) in production.');
+      }
+      if (targetConfig.database.url.includes('localhost') && process.env.ALLOW_LOCALHOST_DB !== 'true') {
+        warnings.push('DATABASE_URL points to localhost in production mode.');
+      }
+    }
+
+    // 2. Admin API Key validation
+    if (!targetConfig.adminApiKey || targetConfig.adminApiKey.trim().length < 16) {
+      errors.push('ADMIN_API_KEY is required in production and must be at least 16 characters long.');
+    }
+
+    // 3. Redis URL validation
+    if (!targetConfig.redis.url || targetConfig.redis.url.trim() === '') {
+      errors.push('REDIS_URL is required in production.');
+    }
+
+    // 4. NVIDIA NIM API Key validation (for workers)
+    if (targetConfig.processMode !== 'api') {
+      if (!targetConfig.nim.apiKey || targetConfig.nim.apiKey.trim() === '') {
+        warnings.push('NVIDIA_NIM_API_KEY is not configured. Candidate verification will fail closed.');
+      }
+    }
+
+    // 5. GitHub Token validation
+    if (!targetConfig.github.token || targetConfig.github.token.trim() === '') {
+      warnings.push('GITHUB_TOKEN is not configured. Repository discovery will be subject to 60 req/hr IP rate limits.');
+    }
+  }
+
+  return {
+    valid: errors.length === 0,
+    errors,
+    warnings,
+  };
+}
 
 /**
  * Strict database safety validator:
