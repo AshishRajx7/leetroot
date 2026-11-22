@@ -1,7 +1,7 @@
 import { Worker, Job } from 'bullmq';
 import { config } from '../../config/env';
 import { getIsRedisConnected } from '../../redis/client';
-import { QUEUE_NAMES, ProblemSyncJobData } from '../queue-manager';
+import { QUEUE_NAMES, ProblemSyncJobData, QueueManager } from '../queue-manager';
 import { syncLeetCodeCatalog } from '../../leetcode/sync';
 
 export async function processSyncJob(data: ProblemSyncJobData = {}): Promise<{
@@ -9,7 +9,7 @@ export async function processSyncJob(data: ProblemSyncJobData = {}): Promise<{
   syncedTags: number;
 }> {
   console.log('[Sync Worker] Running LeetCode catalog refresh...');
-  const result = await syncLeetCodeCatalog(data.limit || 100);
+  const result = await syncLeetCodeCatalog(data.limit || 250);
   console.log(`[Sync Worker] Successfully synced ${result.syncedProblems} problems.`);
   return result;
 }
@@ -28,6 +28,7 @@ export function startSyncWorker(): Worker | null {
     }
   );
 
+  QueueManager.getInstance().registerWorker(QUEUE_NAMES.PROBLEM_SYNC, worker);
   console.log('[BullMQ] Started problem-sync worker');
   return worker;
 }

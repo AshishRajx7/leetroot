@@ -350,12 +350,15 @@ export async function upsertRepo(repo: {
   return id;
 }
 
-export async function upsertTag(tag: {
-  name: string;
-  slug: string;
-  category?: string;
-  description?: string;
-}): Promise<number> {
+export async function upsertTag(
+  tag: {
+    name: string;
+    slug: string;
+    category?: string;
+    description?: string;
+  },
+  client?: any
+): Promise<number> {
   if (getIsPostgresConnected()) {
     const sql = `
       INSERT INTO leetcode_tags (name, slug, category, description)
@@ -367,7 +370,8 @@ export async function upsertTag(tag: {
         description = COALESCE(EXCLUDED.description, leetcode_tags.description)
       RETURNING id;
     `;
-    const res = await query(sql, [
+    const executor = client ? (s: string, p: any[]) => client.query(s, p) : query;
+    const res = await executor(sql, [
       tag.name,
       tag.slug,
       tag.category || 'Algorithms',
@@ -426,9 +430,12 @@ export async function updateScan(
     status?: string;
     candidatesFound?: number;
     examplesVerified?: number;
-    errorMessage?: string;
+    errorMessage?: string | null;
+    clearError?: boolean;
+    commitHash?: string;
   }
 ): Promise<void> {
+  const shouldClearError = updates.clearError === true || updates.errorMessage === null;
   if (getIsPostgresConnected()) {
     const sql = `
       UPDATE scans 
@@ -436,7 +443,8 @@ export async function updateScan(
         status = COALESCE($2, status),
         candidates_found = COALESCE($3, candidates_found),
         examples_verified = COALESCE($4, examples_verified),
-        error_message = COALESCE($5, error_message),
+        error_message = CASE WHEN $6 = true THEN NULL ELSE COALESCE($5, error_message) END,
+        commit_hash = COALESCE($7, commit_hash),
         completed_at = CASE WHEN $2 IN ('completed', 'failed') THEN NOW() ELSE completed_at END
       WHERE id = $1;
     `;
@@ -445,7 +453,9 @@ export async function updateScan(
       updates.status,
       updates.candidatesFound,
       updates.examplesVerified,
-      updates.errorMessage,
+      updates.errorMessage ?? null,
+      shouldClearError,
+      updates.commitHash ?? null,
     ]);
     return;
   }
@@ -455,11 +465,63 @@ export async function updateScan(
     if (updates.status) scan.status = updates.status;
     if (updates.candidatesFound !== undefined) scan.candidates_found = updates.candidatesFound;
     if (updates.examplesVerified !== undefined) scan.examples_verified = updates.examplesVerified;
-    if (updates.errorMessage) scan.error_message = updates.errorMessage;
+    if (updates.commitHash) scan.commit_hash = updates.commitHash;
+    if (shouldClearError) {
+      delete scan.error_message;
+    } else if (updates.errorMessage !== undefined) {
+      scan.error_message = updates.errorMessage;
+    }
     if (['completed', 'failed'].includes(updates.status || '')) {
       scan.completed_at = new Date();
     }
   }
+}
+
+export async function getScanById(
+  id: number
+): Promise<{ id: number; status: string; commitHash: string; errorMessage?: string } | null> {
+  if (getIsPostgresConnected()) {
+    const res = await query(
+      `SELECT id, status, commit_hash AS "commitHash", error_message AS "errorMessage" FROM scans WHERE id = $1;`,
+      [id]
+    );
+    return res.rows[0] || null;
+  }
+  const m = inMemoryDb.scans.find((s) => s.id === id);
+  if (!m) return null;
+  return { id: m.id, status: m.status, commitHash: m.commit_hash, errorMessage: m.error_message };
+}
+
+export async function getRecentScan(
+  repoId: number,
+  commitHash?: string
+): Promise<{ id: number; status: string; commitHash: string; errorMessage?: string } | null> {
+  if (getIsPostgresConnected()) {
+    const sql = commitHash
+      ? `SELECT id, status, commit_hash AS "commitHash", error_message AS "errorMessage" 
+         FROM scans 
+         WHERE repo_id = $1 AND commit_hash = $2 
+         ORDER BY id DESC LIMIT 1;`
+      : `SELECT id, status, commit_hash AS "commitHash", error_message AS "errorMessage" 
+         FROM scans 
+         WHERE repo_id = $1 
+         ORDER BY id DESC LIMIT 1;`;
+    const params = commitHash ? [repoId, commitHash] : [repoId];
+    const res = await query(sql, params);
+    return res.rows[0] || null;
+  }
+
+  const matches = inMemoryDb.scans
+    .filter((s) => s.repo_id === repoId && (!commitHash || s.commit_hash === commitHash))
+    .sort((a, b) => b.id - a.id);
+  if (matches.length === 0) return null;
+  const m = matches[0];
+  return {
+    id: m.id,
+    status: m.status,
+    commitHash: m.commit_hash,
+    errorMessage: m.error_message,
+  };
 }
 
 export async function insertCodeExample(example: {
@@ -584,14 +646,22 @@ export async function linkExampleTag(exampleId: number, tagId: number): Promise<
   }
 }
 
-export async function upsertProblem(problem: {
-  frontendQuestionId: number;
-  title: string;
-  titleSlug: string;
-  difficulty: 'Easy' | 'Medium' | 'Hard';
-  isPaidOnly?: boolean;
-  url: string;
-}): Promise<number> {
+export interface UpsertProblemResult {
+  id: number;
+  isInserted: boolean;
+}
+
+export async function upsertProblemWithStatus(
+  problem: {
+    frontendQuestionId: number;
+    title: string;
+    titleSlug: string;
+    difficulty: 'Easy' | 'Medium' | 'Hard';
+    isPaidOnly?: boolean;
+    url: string;
+  },
+  client?: any
+): Promise<UpsertProblemResult> {
   if (getIsPostgresConnected()) {
     const sql = `
       INSERT INTO leetcode_problems (
@@ -605,9 +675,10 @@ export async function upsertProblem(problem: {
         is_paid_only = EXCLUDED.is_paid_only,
         url = EXCLUDED.url,
         updated_at = NOW()
-      RETURNING id;
+      RETURNING id, (xmax = 0) AS is_inserted;
     `;
-    const res = await query(sql, [
+    const executor = client ? (s: string, p: any[]) => client.query(s, p) : query;
+    const res = await executor(sql, [
       problem.frontendQuestionId,
       problem.title,
       problem.titleSlug,
@@ -615,14 +686,17 @@ export async function upsertProblem(problem: {
       problem.isPaidOnly || false,
       problem.url,
     ]);
-    return res.rows[0].id;
+    return {
+      id: res.rows[0].id,
+      isInserted: Boolean(res.rows[0].is_inserted),
+    };
   }
 
   const existing = inMemoryDb.leetcode_problems.find((p) => p.title_slug === problem.titleSlug);
   if (existing) {
     existing.title = problem.title;
     existing.difficulty = problem.difficulty;
-    return existing.id;
+    return { id: existing.id, isInserted: false };
   }
   const id = getNextId('leetcode_problems');
   inMemoryDb.leetcode_problems.push({
@@ -634,17 +708,33 @@ export async function upsertProblem(problem: {
     is_paid_only: problem.isPaidOnly || false,
     url: problem.url,
   });
-  return id;
+  return { id, isInserted: true };
 }
 
-export async function linkProblemTag(problemId: number, tagId: number): Promise<void> {
+export async function upsertProblem(
+  problem: {
+    frontendQuestionId: number;
+    title: string;
+    titleSlug: string;
+    difficulty: 'Easy' | 'Medium' | 'Hard';
+    isPaidOnly?: boolean;
+    url: string;
+  },
+  client?: any
+): Promise<number> {
+  const result = await upsertProblemWithStatus(problem, client);
+  return result.id;
+}
+
+export async function linkProblemTag(problemId: number, tagId: number, client?: any): Promise<void> {
   if (getIsPostgresConnected()) {
     const sql = `
       INSERT INTO leetcode_problem_tags (leetcode_problem_id, leetcode_tag_id)
       VALUES ($1, $2)
       ON CONFLICT (leetcode_problem_id, leetcode_tag_id) DO NOTHING;
     `;
-    await query(sql, [problemId, tagId]);
+    const executor = client ? (s: string, p: any[]) => client.query(s, p) : query;
+    await executor(sql, [problemId, tagId]);
     return;
   }
 

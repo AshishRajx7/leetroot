@@ -189,6 +189,7 @@ export const config = {
   github: {
     token: process.env.GITHUB_TOKEN || '',
   },
+  adminApiKey: process.env.ADMIN_API_KEY || process.env.METRICS_TOKEN || '',
 };
 
 /**

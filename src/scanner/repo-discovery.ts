@@ -260,3 +260,54 @@ export class RepoDiscoveryService {
     }
   }
 }
+
+/**
+ * Distinguishes transient upstream/network failures from permanent file unavailability:
+ * - Permanent: HTTP 404 (Not Found), 410 (Gone), 400 (Bad Request), unsupported binary/encoding.
+ * - Transient: HTTP 500, 502, 503, 504, 429 (Rate Limit), timeouts, ECONNRESET, ETIMEDOUT,
+ *              ENOTFOUND, ECONNREFUSED, socket hang up, temporary upstream errors.
+ */
+export function isTransientError(err: any): boolean {
+  if (!err) return false;
+  const msg = (err.message || String(err)).toLowerCase();
+  const status = err.status || err.response?.status;
+
+  // Explicit permanent HTTP status codes:
+  if (status === 404 || status === 410 || status === 400 || status === 422) {
+    return false;
+  }
+
+  // Explicit transient HTTP status codes:
+  if (status === 429 || status === 500 || status === 502 || status === 503 || status === 504) {
+    return true;
+  }
+
+  // Permanent file unavailability indicators in error message:
+  if (/\b404\b|\b410\b|\bnot found\b|empty content/i.test(msg)) {
+    return false;
+  }
+
+  // Common transient upstream / network failure patterns:
+  const transientPatterns = [
+    /\b500\b/,
+    /\b502\b/,
+    /\b503\b/,
+    /\b504\b/,
+    /\b429\b/,
+    /rate limit/i,
+    /timeout/i,
+    /timed out/i,
+    /econnreset/i,
+    /etimedout/i,
+    /enotfound/i,
+    /econnrefused/i,
+    /eai_again/i,
+    /socket hang up/i,
+    /network error/i,
+    /service unavailable/i,
+    /temporary failure/i,
+    /overloaded/i,
+  ];
+
+  return transientPatterns.some((pattern) => pattern.test(msg));
+}

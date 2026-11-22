@@ -9,7 +9,10 @@
     "seed": "tsx -e \"import('./src/seeds/seed-runner').then(m => m.runSeeds())\"",
     "test": "tsx test/test-all.ts",
     "test:integration": "tsx test/integration/postgres-integration.test.ts && tsx test/integration/redis-integration.test.ts",
-    "test:integrity": "tsx test/stage5-upstream-integrity.test.ts && tsx test/stage5-idempotent-seeds.test.ts"
+    "test:integrity": "tsx test/stage5-upstream-integrity.test.ts && tsx test/stage5-idempotent-seeds.test.ts",
+    "test:stage6": "tsx test/stage6-scan-to-extension.test.ts",
+    "test:stage7": "tsx test/stage7-catalog-expansion.test.ts",
+    "test:stage8": "tsx test/stage8-operational-reliability.test.ts"
   },
   "keywords": [],
   "author": "",

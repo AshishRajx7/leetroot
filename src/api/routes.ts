@@ -1,4 +1,4 @@
-import { Router, Request, Response } from 'express';
+import { Router, Request, Response, NextFunction } from 'express';
 import {
   getCachedExamplesByTags,
   getCachedExamplesByProblem,
@@ -12,9 +12,57 @@ import { QueueManager } from '../queues/queue-manager';
 import { CURATED_REPOS } from '../config/curated-repos';
 import { getIsPostgresConnected } from '../db/db';
 import { getIsRedisConnected } from '../redis/client';
+import { metricsCollector } from '../metrics/metrics-collector';
+import { config } from '../config/env';
 
 export const apiRouter = Router();
 export const apiV1Router = Router();
+
+/**
+ * Metrics Access Protection Middleware
+ *
+ * Enforces access control for internal operational telemetry:
+ * 1. If ADMIN_API_KEY or METRICS_TOKEN is set, requires 'x-admin-token' or 'Authorization: Bearer <token>'.
+ * 2. In production (NODE_ENV === 'production'), strictly requires an admin token to be configured.
+ * 3. In development/testing when no token is configured, permits loopback/localhost access only.
+ */
+export function verifyMetricsAuth(req: Request, res: Response, next: NextFunction): void {
+  const configuredKey = config.adminApiKey;
+
+  // Case 1: An admin key is configured - strictly enforce authentication
+  if (configuredKey && configuredKey.trim() !== '') {
+    const authHeader = req.headers['authorization'];
+    const tokenHeader = (req.headers['x-admin-token'] as string) || '';
+    const bearerToken = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+
+    if (tokenHeader === configuredKey || bearerToken === configuredKey) {
+      return next();
+    }
+    res.status(401).json({ error: 'Unauthorized: valid admin token required in x-admin-token or Authorization header' });
+    return;
+  }
+
+  // Case 2: In production without configured key, fail closed
+  if (process.env.NODE_ENV === 'production') {
+    res.status(403).json({ error: 'Forbidden: ADMIN_API_KEY must be configured in production' });
+    return;
+  }
+
+  // Case 3: In development or test without configured key, allow loopback/localhost access
+  const ip = req.ip || req.socket.remoteAddress || '';
+  const isLoopback =
+    ip === '127.0.0.1' ||
+    ip === '::1' ||
+    ip === '::ffff:127.0.0.1' ||
+    req.hostname === 'localhost' ||
+    req.hostname === '127.0.0.1';
+
+  if (isLoopback) {
+    return next();
+  }
+
+  res.status(403).json({ error: 'Forbidden: external access to internal metrics requires ADMIN_API_KEY' });
+}
 
 /**
  * Format error responses: sanitize exception details in production to prevent leaking internals.
@@ -210,11 +258,13 @@ apiRouter.get('/problems/:slug', async (req: Request, res: Response) => {
 });
 
 /**
- * Overall system statistics
+ * Overall system statistics and operational metrics
  */
 apiRouter.get('/stats', async (req: Request, res: Response) => {
   try {
     const stats = await getStats();
+    const pipelineMetrics = metricsCollector.getSnapshot();
+
     res.json({
       stats,
       curatedReposCount: CURATED_REPOS.length,
@@ -224,9 +274,39 @@ apiRouter.get('/stats', async (req: Request, res: Response) => {
         stars: r.stars,
         targetPatterns: r.targetPatterns,
       })),
+      metrics: {
+        pipeline: pipelineMetrics,
+      },
     });
   } catch (err: any) {
     res.status(500).json(formatErrorResponse('Internal server error', err));
+  }
+});
+
+/**
+ * Detailed operational metrics endpoint (observability)
+ * Access protected via verifyMetricsAuth. Resilient to Redis connection outages.
+ */
+apiRouter.get('/metrics', verifyMetricsAuth, async (_req: Request, res: Response) => {
+  try {
+    let queueMetrics: any = {};
+    try {
+      const queueManager = QueueManager.getInstance();
+      queueMetrics = await queueManager.getQueueMetrics();
+    } catch (qErr: any) {
+      console.warn('[Metrics] Could not retrieve queue metrics from Redis:', qErr.message);
+      queueMetrics = { error: 'Queue metrics temporarily unavailable' };
+    }
+
+    const pipelineMetrics = metricsCollector.getSnapshot();
+
+    res.json({
+      queues: queueMetrics,
+      pipeline: pipelineMetrics,
+      timestamp: new Date().toISOString(),
+    });
+  } catch (err: any) {
+    res.status(500).json(formatErrorResponse('Failed to fetch metrics', err));
   }
 });
 
@@ -253,7 +333,7 @@ apiRouter.post('/scans/trigger', async (req: Request, res: Response) => {
  */
 apiRouter.post('/sync/trigger', async (req: Request, res: Response) => {
   try {
-    const limit = parseInt(req.body?.limit || '50', 10);
+    const limit = parseInt(req.body?.limit || '250', 10);
     const queueManager = QueueManager.getInstance();
     const jobId = await queueManager.addProblemSyncJob({ limit });
 

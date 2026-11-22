@@ -1,15 +1,15 @@
 import { Worker, Job } from 'bullmq';
 import { config } from '../../config/env';
 import { getIsRedisConnected } from '../../redis/client';
-import { QUEUE_NAMES, LLMVerifyJobData } from '../queue-manager';
+import { QUEUE_NAMES, LLMVerifyJobData, QueueManager } from '../queue-manager';
 import { verifySnippetWithNIM, VerificationStatus } from '../../llm/nim-client';
 import {
   insertCodeExample,
   upsertTag,
   linkExampleTag,
-  updateScan,
 } from '../../db/queries';
 import { invalidateExamplesCache } from '../../redis/cache';
+import { metricsCollector } from '../../metrics/metrics-collector';
 
 export async function processVerifyJob(data: LLMVerifyJobData): Promise<{
   verified: boolean;
@@ -17,6 +17,7 @@ export async function processVerifyJob(data: LLMVerifyJobData): Promise<{
   exampleId?: number;
   error?: string;
 }> {
+  const startTime = Date.now();
   const { repoFullName, repoId, scanId, candidate } = data;
 
   console.log(`[LLM Verify] Verifying candidate in ${repoFullName}:${candidate.filePath} (hypotheses: ${candidate.detectedPatterns.join(', ')})`);
@@ -30,13 +31,24 @@ export async function processVerifyJob(data: LLMVerifyJobData): Promise<{
     codeSnippet: candidate.codeSnippet,
   });
 
+  const durationMs = Date.now() - startTime;
+  metricsCollector.recordDuration('verification', durationMs);
+
   if (verification.status === VerificationStatus.FAILED_TRANSIENT) {
+    metricsCollector.increment('transientVerificationFailures');
     console.warn(`[LLM Verify] Transient verification failure for ${candidate.filePath}: ${verification.error}`);
     // Throw error so BullMQ can manage retry lifecycle
     throw new Error(`Transient verification failure: ${verification.error}`);
   }
 
+  if (verification.status === VerificationStatus.FAILED_PERMANENT) {
+    metricsCollector.increment('permanentVerificationFailures');
+    console.log(`[LLM Verify] Permanent verification failure for ${candidate.filePath}: ${verification.error}`);
+    return { verified: false, status: verification.status, error: verification.error };
+  }
+
   if (verification.status !== VerificationStatus.VERIFIED || !verification.isGenuineDSA || verification.confidence < 0.7) {
+    metricsCollector.increment('candidatesRejected');
     console.log(`[LLM Verify] Candidate not verified (status: ${verification.status}, reason: ${verification.error || 'confidence < 0.7 or not genuine DSA'})`);
     return { verified: false, status: verification.status, error: verification.error };
   }
@@ -71,6 +83,7 @@ export async function processVerifyJob(data: LLMVerifyJobData): Promise<{
     await invalidateExamplesCache(tagSlug);
   }
 
+  metricsCollector.increment('candidatesVerified');
   console.log(`[LLM Verify] Saved verified example #${exampleId} (${verification.allTags.join(', ')}) for ${repoFullName}`);
   return { verified: true, status: VerificationStatus.VERIFIED, exampleId };
 }
@@ -101,14 +114,7 @@ export function startVerifyWorker(): Worker | null {
     }
   );
 
-  worker.on('completed', (job) => {
-    // console.log(`[LLM Verify Worker] Job ${job.id} completed`);
-  });
-
-  worker.on('failed', (job, err) => {
-    console.error(`[LLM Verify Worker] Job ${job?.id} failed:`, err.message);
-  });
-
+  QueueManager.getInstance().registerWorker(QUEUE_NAMES.LLM_VERIFY, worker);
   console.log(`[BullMQ] Started llm-verify worker with rate limit ${config.nim.rateLimitRpm} RPM`);
   return worker;
 }

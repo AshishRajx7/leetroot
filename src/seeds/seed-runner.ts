@@ -18,7 +18,7 @@ export async function runSeeds(): Promise<{
 
   // 1. First sync core LeetCode problems catalog
   try {
-    await syncLeetCodeCatalog(50);
+    await syncLeetCodeCatalog(250);
   } catch (err: any) {
     console.warn('[Seed Runner] LeetCode catalog initial sync warning:', err.message);
   }

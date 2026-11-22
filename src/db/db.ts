@@ -70,7 +70,12 @@ export async function initDb(): Promise<boolean> {
     pool = new Pool({
       connectionString: config.database.url,
       connectionTimeoutMillis: 3000,
+      idleTimeoutMillis: 30000,
       max: 20,
+    });
+
+    pool.on('error', (err) => {
+      console.error('[DB Pool] Unexpected error on idle client:', err.message);
     });
 
     const client = await pool.connect();
