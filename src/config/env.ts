@@ -194,7 +194,12 @@ export const config = {
   github: {
     token: process.env.GITHUB_TOKEN || '',
   },
-  adminApiKey: process.env.ADMIN_API_KEY || process.env.METRICS_TOKEN || '',
+  adminApiKey:
+    process.env.ADMIN_API_KEY ||
+    process.env.METRICS_AUTH_TOKEN ||
+    process.env.METRICS_TOKEN ||
+    process.env.API_BEARER_TOKEN ||
+    '',
 };
 
 export interface ProductionValidationResult {
@@ -216,7 +221,7 @@ export function validateProductionConfig(
   const warnings: string[] = [];
 
   if (overrideEnv === 'production') {
-    // 1. Database validation
+    // 1. Shared Database validation (required across all modes)
     if (!targetConfig.database.url || targetConfig.database.url.trim() === '') {
       errors.push('DATABASE_URL is required in production.');
     } else {
@@ -228,26 +233,37 @@ export function validateProductionConfig(
       }
     }
 
-    // 2. Admin API Key validation
-    if (!targetConfig.adminApiKey || targetConfig.adminApiKey.trim().length < 16) {
-      errors.push('ADMIN_API_KEY is required in production and must be at least 16 characters long.');
-    }
-
-    // 3. Redis URL validation
+    // 2. Shared Redis URL validation (required across all modes)
     if (!targetConfig.redis.url || targetConfig.redis.url.trim() === '') {
       errors.push('REDIS_URL is required in production.');
     }
 
-    // 4. NVIDIA NIM API Key validation (for workers)
-    if (targetConfig.processMode !== 'api') {
-      if (!targetConfig.nim.apiKey || targetConfig.nim.apiKey.trim() === '') {
-        warnings.push('NVIDIA_NIM_API_KEY is not configured. Candidate verification will fail closed.');
+    const mode = targetConfig.processMode;
+
+    // 3. API mode validation (api or all)
+    if (mode === 'api' || mode === 'all') {
+      if (!targetConfig.adminApiKey || targetConfig.adminApiKey.trim().length < 16) {
+        errors.push('ADMIN_API_KEY is required in production for API mode and must be at least 16 characters long.');
       }
     }
 
-    // 5. GitHub Token validation
-    if (!targetConfig.github.token || targetConfig.github.token.trim() === '') {
-      warnings.push('GITHUB_TOKEN is not configured. Repository discovery will be subject to 60 req/hr IP rate limits.');
+    // 4. Worker mode validation (worker or all)
+    if (mode === 'worker' || mode === 'all') {
+      // GitHub Token validation for repository discovery
+      if (!targetConfig.github.token || targetConfig.github.token.trim() === '') {
+        errors.push('GITHUB_TOKEN is required in production for worker mode to avoid API rate limiting.');
+      }
+
+      // NVIDIA NIM API Key validation (only when verification worker is active)
+      if (process.env.DISABLE_VERIFY_WORKER !== 'true') {
+        if (!targetConfig.nim.apiKey || targetConfig.nim.apiKey.trim() === '') {
+          errors.push('NVIDIA_NIM_API_KEY is required in production when verification worker is enabled.');
+        } else if (targetConfig.nim.apiKey.includes('mock') || targetConfig.nim.apiKey.includes('demo')) {
+          errors.push('NVIDIA_NIM_API_KEY must not use demo or mock keys in production.');
+        }
+      } else {
+        warnings.push('Verification worker disabled by DISABLE_VERIFY_WORKER=true; NVIDIA NIM credentials not required.');
+      }
     }
   }
 

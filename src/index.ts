@@ -1,3 +1,4 @@
+import fs from 'fs';
 import { config, validateProductionConfig } from './config/env';
 import { initDb, closeDb } from './db/db';
 import { initRedis } from './redis/client';
@@ -8,6 +9,7 @@ import { startSyncWorker } from './queues/workers/sync-worker';
 import { runSeeds } from './seeds/seed-runner';
 import { getStats } from './db/queries';
 import { createServer } from './api/server';
+import { WORKER_HEARTBEAT_PATH } from './scripts/healthcheck';
 
 async function bootstrap() {
   console.log('====================================================');
@@ -38,13 +40,29 @@ async function bootstrap() {
   // 3. Initialize BullMQ Queues
   const queueManager = QueueManager.getInstance();
 
-  // 4. Start BullMQ Workers (in worker or all mode)
+  // 4. Start BullMQ Workers & Health Heartbeat (in worker or all mode)
+  let heartbeatTimer: NodeJS.Timeout | null = null;
   if (config.processMode === 'worker' || config.processMode === 'all') {
     if (redisOk) {
       startScanWorker();
-      startVerifyWorker();
+      if (process.env.DISABLE_VERIFY_WORKER !== 'true') {
+        startVerifyWorker();
+        console.log('[Bootstrap] Started BullMQ background workers (scan, verify, sync)');
+      } else {
+        console.log('[Bootstrap] Verification worker disabled by DISABLE_VERIFY_WORKER=true (scan and sync active)');
+      }
       startSyncWorker();
-      console.log('[Bootstrap] Started all 3 BullMQ background workers (scan, verify, sync)');
+
+      // Establish filesystem heartbeat for container/process health checks
+      const updateHeartbeat = () => {
+        try {
+          fs.writeFileSync(WORKER_HEARTBEAT_PATH, Date.now().toString(), 'utf8');
+        } catch {}
+      };
+      updateHeartbeat();
+      heartbeatTimer = setInterval(updateHeartbeat, 5000);
+      heartbeatTimer.unref();
+      console.log(`[Bootstrap] Initialized worker process heartbeat at ${WORKER_HEARTBEAT_PATH}`);
     } else {
       console.warn('[Bootstrap Warning] Redis unavailable; background workers not started.');
     }
@@ -126,6 +144,17 @@ async function bootstrap() {
     } catch (err: any) {
       console.warn('[Shutdown] Note while closing BullMQ queues:', err.message);
     }
+
+    // Clear worker health heartbeat
+    if (heartbeatTimer) {
+      clearInterval(heartbeatTimer);
+      heartbeatTimer = null;
+    }
+    try {
+      if (fs.existsSync(WORKER_HEARTBEAT_PATH)) {
+        fs.unlinkSync(WORKER_HEARTBEAT_PATH);
+      }
+    } catch {}
 
     const finalizeCleanup = async () => {
       try {

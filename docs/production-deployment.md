@@ -97,7 +97,7 @@ Create `/etc/leetroot/production.env` (or a Kubernetes Secret) with permissions 
 ```bash
 # Core Mode
 NODE_ENV=production
-MODE=api                  # Set to 'api' for web server, 'worker' for background jobs
+MODE=api                  # Set to 'api' for web server, 'worker' for background jobs, 'all' for single container
 PORT=4000
 LOG_LEVEL=info
 
@@ -110,18 +110,34 @@ POSTGRES_SSL=false        # Set to 'true' for RDS / Cloud SQL
 REDIS_URL=redis://redis.internal.net:6379/0
 CACHE_TTL_SECONDS=86400
 
-# Security (Minimum 32 random hex characters)
-# Generate with: openssl rand -hex 24
+# Security & Admin Authentication (Minimum 16 characters, 32+ hex recommended)
+# Standardized as ADMIN_API_KEY (supports METRICS_AUTH_TOKEN / METRICS_TOKEN as aliases)
 ADMIN_API_KEY=b9f2c8d17e3a45690b2e8d7123456789abcdef0123456789
 CORS_ORIGIN=*
 
 # Upstream API Tokens
+# GITHUB_TOKEN: Required for MODE=worker to prevent 60 req/hr IP rate limits
+GITHUB_TOKEN=ghp_YOUR_GITHUB_PERSONAL_ACCESS_TOKEN
+
+# NVIDIA_NIM_API_KEY: Required for verification worker (unless DISABLE_VERIFY_WORKER=true)
 NVIDIA_NIM_API_KEY=nvapi-YOUR_NVIDIA_NIM_TOKEN
 NVIDIA_NIM_BASE_URL=https://integrate.api.nvidia.com/v1
 NVIDIA_NIM_MODEL=meta/llama-3.3-70b-instruct
-GITHUB_TOKEN=ghp_YOUR_GITHUB_PERSONAL_ACCESS_TOKEN
+DISABLE_VERIFY_WORKER=false   # Set to 'true' to deploy scanning/sync workers without NIM credits
 AUTO_SEED=false
 ```
+
+### Mode-Aware Environment Validation Matrix
+
+LeetRoot enforces fail-fast validation at boot based on the active `MODE`:
+
+| Configuration Variable | Required for `MODE=api` | Required for `MODE=worker` | Required for `MODE=all` | Fail-Fast Condition |
+| :--- | :---: | :---: | :---: | :--- |
+| `DATABASE_URL` | **Yes** | **Yes** | **Yes** | Missing, empty, or default dev password (`leetroot_secret`) |
+| `REDIS_URL` | **Yes** | **Yes** | **Yes** | Missing or empty |
+| `ADMIN_API_KEY` | **Yes** | No | **Yes** | Missing or length $< 16$ characters |
+| `GITHUB_TOKEN` | No | **Yes** | **Yes** | Missing or empty (prevents 60 req/hr rate limits) |
+| `NVIDIA_NIM_API_KEY` | No | **Yes\*** | **Yes\*** | Missing, demo, or mock key (\*unless `DISABLE_VERIFY_WORKER=true`) |
 
 > [!WARNING]
 > Never set `DATABASE_URL` with the development password `leetroot_secret`. In production, LeetRoot will fail-fast at boot if default secrets or short admin keys (<16 chars) are detected.
@@ -130,7 +146,7 @@ AUTO_SEED=false
 
 ## 4. Docker Image Build
 
-The application uses a 2-stage build that compiles TypeScript in the builder stage and packages a minimal Alpine runtime running under the non-root `node` user:
+The application uses a 2-stage build on **Node.js 22 LTS (Active LTS runtime)** (`node:22-alpine`) that compiles TypeScript in the builder stage and packages a minimal Alpine runtime running under the non-root `node` user with `tini` signal handling:
 
 ```bash
 # Build production Docker image
@@ -142,7 +158,18 @@ docker images leetroot:1.0.0
 
 ---
 
-## 5. Database Provisioning & Tuning
+## 5. Database Provisioning & Indexing Architecture
+
+### Production Indexing Architecture
+LeetRoot associates LeetCode problems with verified open-source code examples through a high-performance topic taxonomy join:
+$$\text{LeetCode Problem} \xrightarrow{\text{slug}} \text{LeetCode Problem Tags} \xrightarrow{\text{tag\_id}} \text{Code Example Tags} \xrightarrow{\text{example\_id}} \text{Code Examples}$$
+
+The database schema utilizes the following purpose-built indexes to ensure $O(\log n)$ performance:
+1. `idx_code_example_tags_covering` on `code_example_tags (leetcode_tag_id, code_example_id)`: **Primary covering index** enabling direct index-only lookups from topic tags to verified example IDs without full table scans.
+2. `idx_problem_tags_problem` on `leetcode_problem_tags (leetcode_problem_id)`: Fast index lookup of problem-tag relationships.
+3. `idx_problems_slug` on `leetcode_problems (title_slug)`: Index for resolving incoming browser extension problem requests.
+4. `idx_code_examples_repo` on `code_examples (repo_id)`: Foreign key index for repo joins.
+5. `uq_code_examples_location` on `code_examples (repo_id, file_path, start_line, end_line)`: Guarantees idempotency on duplicate verification jobs.
 
 ### Connection Pool Budgeting
 
@@ -228,27 +255,37 @@ docker run -d \
 
 ## 10. Health & Readiness Verification
 
-### 1. Liveness Probe (Process Responsive)
+LeetRoot uses a mode-aware health check mechanism via `dist/scripts/healthcheck.js` that evaluates the appropriate health signals for each runtime:
+
+### 1. API Liveness Probe (`MODE=api` or `MODE=all`)
 ```bash
 curl -i http://localhost:4000/health/live
 # HTTP/1.1 200 OK
 # {"status":"ok","uptimeSeconds":124,"timestamp":"2026-11-22T..."}
 ```
 
-### 2. Readiness Probe (Dependencies Responsive)
+### 2. API Readiness Probe (`MODE=api` or `MODE=all`)
 ```bash
 curl -i http://localhost:4000/health/ready
 # HTTP/1.1 200 OK
 # {"status":"ready","dependencies":{"postgres":"connected","redis":"connected"},"timestamp":"..."}
 ```
 
-### 3. Canonical Examples API
+### 3. Worker Process Health (`MODE=worker`)
+The worker process writes a periodic heartbeat timestamp to `/tmp/leetroot-worker-heartbeat` every 5 seconds. The container healthcheck verifies this heartbeat without exposing an unnecessary public HTTP port:
+```bash
+# Execute container healthcheck directly
+docker exec leetroot-worker node dist/scripts/healthcheck.js
+# Exits with 0 if worker heartbeat is healthy (<30s staleness)
+```
+
+### 4. Canonical Examples API
 ```bash
 curl -i http://localhost:4000/api/v1/problems/merge-k-sorted-lists/examples?limit=5
 # HTTP/1.1 200 OK
 ```
 
-### 4. Operational Metrics (Authenticated)
+### 5. Operational Metrics (Authenticated)
 ```bash
 curl -i -H "x-admin-token: YOUR_ADMIN_API_KEY" http://localhost:4000/api/metrics
 # HTTP/1.1 200 OK

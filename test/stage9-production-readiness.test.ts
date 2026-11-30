@@ -125,6 +125,7 @@ async function runStage9Tests() {
     const validProdConfig: any = {
       ...config,
       nodeEnv: 'production',
+      processMode: 'all',
       database: { ...config.database, url: 'postgresql://leetroot:strong_pass@prod-db:5432/leetroot' },
       adminApiKey: 'valid-32-char-random-secret-key-1234',
       redis: { ...config.redis, url: 'redis://redis:6379' },
@@ -134,6 +135,68 @@ async function runStage9Tests() {
     const resValidProd = validateProductionConfig(validProdConfig, 'production');
     assert(resValidProd.valid === true, 'Accepts valid production configuration');
     assert(resValidProd.errors.length === 0, 'Zero errors on valid production configuration');
+
+    // 6. Mode-aware validation: MODE=api does NOT require GitHub or NIM credentials
+    const validApiConfig: any = {
+      ...config,
+      nodeEnv: 'production',
+      processMode: 'api',
+      database: { ...config.database, url: 'postgresql://leetroot:strong_pass@prod-db:5432/leetroot' },
+      adminApiKey: 'valid-32-char-random-secret-key-1234',
+      redis: { ...config.redis, url: 'redis://redis:6379' },
+      github: { token: '' }, // empty github token
+      nim: { ...config.nim, apiKey: '' }, // empty NIM key
+    };
+    const resValidApi = validateProductionConfig(validApiConfig, 'production');
+    assert(resValidApi.valid === true, 'MODE=api is valid without GitHub or NIM credentials');
+    assert(resValidApi.errors.length === 0, 'MODE=api produces 0 errors without worker credentials');
+
+    // 7. Mode-aware validation: MODE=api FAILS without ADMIN_API_KEY
+    const invalidApiConfig: any = {
+      ...validApiConfig,
+      adminApiKey: '',
+    };
+    const resInvalidApi = validateProductionConfig(invalidApiConfig, 'production');
+    assert(resInvalidApi.valid === false, 'MODE=api fails when ADMIN_API_KEY is missing');
+    assert(resInvalidApi.errors.some((e) => e.includes('ADMIN_API_KEY is required in production for API mode')), 'Includes API mode admin key error');
+
+    // 8. Mode-aware validation: MODE=worker does NOT require ADMIN_API_KEY
+    const validWorkerConfig: any = {
+      ...config,
+      nodeEnv: 'production',
+      processMode: 'worker',
+      database: { ...config.database, url: 'postgresql://leetroot:strong_pass@prod-db:5432/leetroot' },
+      adminApiKey: '', // empty admin key
+      redis: { ...config.redis, url: 'redis://redis:6379' },
+      github: { token: 'ghp_sample_worker_token' },
+      nim: { ...config.nim, apiKey: 'nvapi-sample-worker-key' },
+    };
+    const resValidWorker = validateProductionConfig(validWorkerConfig, 'production');
+    assert(resValidWorker.valid === true, 'MODE=worker is valid without ADMIN_API_KEY');
+    assert(resValidWorker.errors.length === 0, 'MODE=worker produces 0 errors without ADMIN_API_KEY');
+
+    // 9. Mode-aware validation: MODE=worker FAILS without GITHUB_TOKEN
+    const missingGithubWorkerConfig: any = {
+      ...validWorkerConfig,
+      github: { token: '' },
+    };
+    const resMissingGithub = validateProductionConfig(missingGithubWorkerConfig, 'production');
+    assert(resMissingGithub.valid === false, 'MODE=worker fails when GITHUB_TOKEN is missing');
+    assert(resMissingGithub.errors.some((e) => e.includes('GITHUB_TOKEN is required in production for worker mode')), 'Includes worker GITHUB_TOKEN error');
+
+    // 10. Mode-aware validation: MODE=worker FAILS without NVIDIA_NIM_API_KEY when verify worker enabled
+    const missingNimWorkerConfig: any = {
+      ...validWorkerConfig,
+      nim: { ...config.nim, apiKey: '' },
+    };
+    const resMissingNim = validateProductionConfig(missingNimWorkerConfig, 'production');
+    assert(resMissingNim.valid === false, 'MODE=worker fails when NVIDIA_NIM_API_KEY is missing with verification worker enabled');
+
+    // 11. Mode-aware validation: MODE=worker SUCCEEDS without NVIDIA_NIM_API_KEY if DISABLE_VERIFY_WORKER=true
+    process.env.DISABLE_VERIFY_WORKER = 'true';
+    const resDisabledVerifyWorker = validateProductionConfig(missingNimWorkerConfig, 'production');
+    assert(resDisabledVerifyWorker.valid === true, 'MODE=worker succeeds without NIM key when DISABLE_VERIFY_WORKER=true');
+    delete process.env.DISABLE_VERIFY_WORKER;
 
     // =========================================================================
     // PART C: PROCESS ARCHITECTURE & MODES
@@ -173,6 +236,36 @@ async function runStage9Tests() {
     assert(apiHealthRes.status === 200, 'GET /api/health returns 200 OK');
     assert(apiHealthRes.data.postgresConnected === true, 'api/health reports postgresConnected: true');
     assert(apiHealthRes.data.redisConnected === true, 'api/health reports redisConnected: true');
+
+    // 4. Mode-aware Container Healthcheck Script (/scripts/healthcheck)
+    const { runHealthcheck, WORKER_HEARTBEAT_PATH } = await import('../src/scripts/healthcheck');
+    const fs = await import('fs');
+
+    // Test API mode healthcheck
+    process.env.MODE = 'api';
+    process.env.PORT = port.toString();
+    const apiHealthScriptResult = await runHealthcheck();
+    assert(apiHealthScriptResult === true, 'Container healthcheck script succeeds for MODE=api when API is online');
+
+    // Test Worker mode healthcheck: fails when heartbeat file is missing
+    process.env.MODE = 'worker';
+    try {
+      if (fs.existsSync(WORKER_HEARTBEAT_PATH)) fs.unlinkSync(WORKER_HEARTBEAT_PATH);
+    } catch {}
+    const workerHealthWithoutHeartbeat = await runHealthcheck();
+    assert(workerHealthWithoutHeartbeat === false, 'Container healthcheck script fails for MODE=worker when heartbeat is absent');
+
+    // Test Worker mode healthcheck: succeeds when heartbeat file is fresh
+    fs.writeFileSync(WORKER_HEARTBEAT_PATH, Date.now().toString(), 'utf8');
+    const workerHealthWithHeartbeat = await runHealthcheck();
+    assert(workerHealthWithHeartbeat === true, 'Container healthcheck script succeeds for MODE=worker when heartbeat is fresh');
+
+    // Clean up heartbeat file
+    try {
+      if (fs.existsSync(WORKER_HEARTBEAT_PATH)) fs.unlinkSync(WORKER_HEARTBEAT_PATH);
+    } catch {}
+    delete process.env.MODE;
+    delete process.env.PORT;
 
     // =========================================================================
     // PART E: SECURITY HEADERS, BODY LIMITS & RATE LIMITING
@@ -239,6 +332,18 @@ async function runStage9Tests() {
     const secondMigResult = await runMigrations();
     assert(secondMigResult.applied.length === 0, 'Subsequent migration run applied 0 migrations (idempotent)');
     assert(secondMigResult.skipped.includes('001'), "Subsequent run skipped version '001'");
+
+    // Concurrent migration safety test: multiple replicas executing simultaneously serialize via advisory lock
+    const [concurrentResultA, concurrentResultB] = await Promise.all([
+      runMigrations(),
+      runMigrations(),
+    ]);
+    assert(Array.isArray(concurrentResultA.skipped), 'Concurrent migration runner A finished cleanly');
+    assert(Array.isArray(concurrentResultB.skipped), 'Concurrent migration runner B finished cleanly');
+    assert(
+      concurrentResultA.applied.length + concurrentResultB.applied.length === 0,
+      'Concurrent runners did not double-apply any migrations'
+    );
 
     // =========================================================================
     // PART G: SECRETS LEAKAGE PROTECTION

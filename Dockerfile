@@ -6,7 +6,7 @@
 # ------------------------------------------------------------------------------
 # Stage 1: Build & Prune Dependencies
 # ------------------------------------------------------------------------------
-FROM node:20-alpine AS builder
+FROM node:22-alpine AS builder
 
 WORKDIR /app
 
@@ -26,9 +26,9 @@ RUN npm run build
 RUN npm prune --omit=dev
 
 # ------------------------------------------------------------------------------
-# Stage 2: Minimal Production Runtime
+# Stage 2: Minimal Production Runtime (Node 22 Active LTS)
 # ------------------------------------------------------------------------------
-FROM node:20-alpine AS runner
+FROM node:22-alpine AS runner
 
 WORKDIR /app
 
@@ -56,6 +56,10 @@ USER node
 
 # Expose default API port
 EXPOSE 4000
+
+# Mode-aware container healthcheck (verifies HTTP liveness for API, heartbeat for workers)
+HEALTHCHECK --interval=15s --timeout=5s --start-period=15s --retries=3 \
+  CMD ["node", "dist/scripts/healthcheck.js"]
 
 # Use tini as init process to properly forward signals to Node.js
 ENTRYPOINT ["/sbin/tini", "--"]
